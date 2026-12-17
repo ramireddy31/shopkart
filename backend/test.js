@@ -644,8 +644,176 @@ async function runTests() {
     console.log('✔ Test 32 Passed: Bonus Wishlist Count returns accurate count');
   }
 
+  // ==========================================
+  // LAB 05: SHOPPING CART TESTS
+  // ==========================================
+  console.log('\n--- Starting ShopKart Cart Tests ---');
+
+  // Extend Customer mock to support cart operations (populate cart.product)
+  const originalFindById = Customer.findById;
+  Customer.findById = (id) => {
+    const findCust = () => db.find((c) => String(c._id) === String(id));
+    const baseChain = {
+      select: async (fields) => {
+        const cust = findCust();
+        if (!cust) return null;
+        if (fields === '-password') {
+          const { password, ...rest } = cust;
+          return rest;
+        }
+        return cust;
+      },
+      populate: (popPath, popFields) => {
+        const cust = findCust();
+        if (!cust) return Promise.resolve(null);
+        if (popPath === 'cart.product' || (typeof popPath === 'object' && popPath.path === 'cart.product')) {
+          const populatedCart = (cust.cart || []).map((item) => {
+            const prod = productDb.find((p) => String(p._id) === String(item.product));
+            return { ...item, product: prod || null };
+          });
+          return Promise.resolve({
+            ...cust,
+            cart: populatedCart,
+            wishlist: cust.wishlist || [],
+            save: async function () {
+              const idx = db.findIndex((c) => String(c._id) === String(id));
+              if (idx !== -1) {
+                db[idx].cart = this.cart;
+                db[idx].wishlist = this.wishlist;
+              }
+              return this;
+            },
+            populate: async function () { return this; },
+          });
+        }
+        // Fallback for wishlist populate
+        const populatedList = (cust.wishlist || []).map((prodId) => {
+          return productDb.find((p) => String(p._id) === String(prodId)) || { _id: prodId };
+        });
+        return Promise.resolve({
+          ...cust,
+          wishlist: populatedList,
+        });
+      },
+      then: (resolve, reject) => {
+        try {
+          const cust = findCust();
+          if (!cust) return resolve(null);
+          const custObj = {
+            ...cust,
+            cart: cust.cart || [],
+            wishlist: cust.wishlist || [],
+            save: async function () {
+              const idx = db.findIndex((c) => String(c._id) === String(id));
+              if (idx !== -1) {
+                db[idx].password = this.password;
+                db[idx].wishlist = this.wishlist;
+                db[idx].cart = this.cart;
+              }
+              return this;
+            },
+            populate: async function () { return this; },
+          };
+          resolve(custObj);
+        } catch (err) {
+          reject(err);
+        }
+      },
+    };
+    return baseChain;
+  };
+
+  const {
+    addToCart,
+    getCart,
+    updateCartQuantity,
+    removeFromCart,
+  } = require('./controllers/cart.controller');
+
+  // Ensure test user has empty cart
+  user.cart = [];
+
+  // Test 33: Add to cart - invalid product ID -> 400
+  {
+    const req = { user: { _id: user._id }, params: { productId: 'bad-id' } };
+    const res = createMockRes();
+    await addToCart(req, res);
+    assert.strictEqual(res.statusCode, 400, 'Should return 400 for invalid product ID');
+    console.log('✔ Test 33 Passed: Add to Cart returns 400 for malformed product ID');
+  }
+
+  // Test 34: Add to cart - non-existent product -> 404
+  {
+    const req = { user: { _id: user._id }, params: { productId: '000000000000000000000999' } };
+    const res = createMockRes();
+    await addToCart(req, res);
+    assert.strictEqual(res.statusCode, 404, 'Should return 404 when product does not exist');
+    console.log('✔ Test 34 Passed: Add to Cart returns 404 for non-existent product');
+  }
+
+  // Test 35: Add to cart - success -> 200
+  {
+    const req = { user: { _id: user._id }, params: { productId: createdProductId } };
+    const res = createMockRes();
+    await addToCart(req, res);
+    assert.strictEqual(res.statusCode, 200, 'Should return 200 on success');
+    assert.strictEqual(res.body.success, true);
+    assert.ok(user.cart.length > 0, 'Cart should have an item');
+    console.log('✔ Test 35 Passed: Add to Cart succeeds (200) and adds item with quantity 1');
+  }
+
+  // Test 36: Add same product again -> quantity increments
+  {
+    const req = { user: { _id: user._id }, params: { productId: createdProductId } };
+    const res = createMockRes();
+    await addToCart(req, res);
+    assert.strictEqual(res.statusCode, 200);
+    const cartItem = user.cart.find((i) => String(i.product) === String(createdProductId));
+    assert.strictEqual(cartItem.quantity, 2, 'Quantity should increment to 2');
+    console.log('✔ Test 36 Passed: Adding same product increments quantity instead of duplicating');
+  }
+
+  // Test 37: Update cart quantity - invalid quantity -> 400
+  {
+    const req = { user: { _id: user._id }, params: { productId: createdProductId }, body: { quantity: 0 } };
+    const res = createMockRes();
+    await updateCartQuantity(req, res);
+    assert.strictEqual(res.statusCode, 400, 'Should return 400 for quantity < 1');
+    console.log('✔ Test 37 Passed: Update Cart Quantity returns 400 for quantity < 1');
+  }
+
+  // Test 38: Update cart quantity - exceeds stock -> 400
+  {
+    const req = { user: { _id: user._id }, params: { productId: createdProductId }, body: { quantity: 999 } };
+    const res = createMockRes();
+    await updateCartQuantity(req, res);
+    assert.strictEqual(res.statusCode, 400, 'Should return 400 when quantity exceeds stock');
+    console.log('✔ Test 38 Passed: Update Cart Quantity returns 400 when exceeding stock');
+  }
+
+  // Test 39: Update cart quantity - success -> 200
+  {
+    const req = { user: { _id: user._id }, params: { productId: createdProductId }, body: { quantity: 3 } };
+    const res = createMockRes();
+    await updateCartQuantity(req, res);
+    assert.strictEqual(res.statusCode, 200);
+    const cartItem = user.cart.find((i) => String(i.product) === String(createdProductId));
+    assert.strictEqual(cartItem.quantity, 3, 'Quantity should be updated to 3');
+    console.log('✔ Test 39 Passed: Update Cart Quantity succeeds (200) and sets correct quantity');
+  }
+
+  // Test 40: Remove from cart - success -> 200
+  {
+    const req = { user: { _id: user._id }, params: { productId: createdProductId } };
+    const res = createMockRes();
+    await removeFromCart(req, res);
+    assert.strictEqual(res.statusCode, 200);
+    assert.strictEqual(user.cart.length, 0, 'Cart should be empty after removal');
+    console.log('✔ Test 40 Passed: Remove from Cart succeeds (200) and empties the cart');
+  }
+
   console.log('\n==========================================');
-  console.log('All 32/32 Labs 01 + 03 + 04 Tests PASSED! 🎉');
+  console.log('All 40/40 Labs 01 + 03 + 04 + 05 Tests PASSED! 🎉');
   console.log('==========================================\n');
 }
 
