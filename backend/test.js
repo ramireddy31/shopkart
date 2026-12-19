@@ -812,8 +812,99 @@ async function runTests() {
     console.log('✔ Test 40 Passed: Remove from Cart succeeds (200) and empties the cart');
   }
 
+  // ─── Lab 06: Orders & Payment ───────────────────────────────────────────────
+  const Order = require('./models/order.model');
+  const { createPaymentOrder, verifyPayment } = require('./controllers/order.controller');
+
+  // Test 41: createPaymentOrder - no shipping address -> 400
+  {
+    const req = { user: { _id: user._id }, body: {} };
+    const res = createMockRes();
+    await createPaymentOrder(req, res);
+    assert.strictEqual(res.statusCode, 400);
+    assert.ok(/fullName/.test(res.body.message), 'Should name the first missing field');
+    console.log('✔ Test 41 Passed: Create Payment Order returns 400 when shipping address is missing');
+  }
+
+  // Test 42: createPaymentOrder - whitespace-only field counts as missing -> 400
+  {
+    const shippingAddress = {
+      fullName: 'Test User', phone: '9999999999', addressLine1: '1 Main St',
+      city: '   ', state: 'KA', pincode: '560001',
+    };
+    const req = { user: { _id: user._id }, body: { shippingAddress } };
+    const res = createMockRes();
+    await createPaymentOrder(req, res);
+    assert.strictEqual(res.statusCode, 400);
+    assert.ok(/city/.test(res.body.message), 'Should report the blank city field');
+    console.log('✔ Test 42 Passed: Create Payment Order rejects whitespace-only shipping fields');
+  }
+
+  // Test 43: verifyPayment - missing orderId -> 400
+  {
+    const req = { user: { _id: user._id }, body: {} };
+    const res = createMockRes();
+    await verifyPayment(req, res);
+    assert.strictEqual(res.statusCode, 400);
+    assert.strictEqual(res.body.message, 'orderId is required');
+    console.log('✔ Test 43 Passed: Verify Payment returns 400 when orderId is missing');
+  }
+
+  // Test 44: verifyPayment - unknown order -> 404
+  {
+    Order.findById = async () => null;
+    const req = { user: { _id: user._id }, body: { orderId: 'missing-order' } };
+    const res = createMockRes();
+    await verifyPayment(req, res);
+    assert.strictEqual(res.statusCode, 404);
+    console.log('✔ Test 44 Passed: Verify Payment returns 404 for an unknown order');
+  }
+
+  // Test 45: verifyPayment - order belongs to someone else -> 403
+  {
+    Order.findById = async () => ({ user: 'another-user-id' });
+    const req = { user: { _id: user._id }, body: { orderId: 'someone-elses-order' } };
+    const res = createMockRes();
+    await verifyPayment(req, res);
+    assert.strictEqual(res.statusCode, 403);
+    console.log('✔ Test 45 Passed: Verify Payment returns 403 when the order belongs to another user');
+  }
+
+  // Test 46: verifyPayment - bad signature -> 400, order marked FAILED, cart untouched
+  {
+    const previousSecret = process.env.RAZORPAY_KEY_SECRET;
+    process.env.RAZORPAY_KEY_SECRET = 'test_razorpay_secret';
+    let saved = false;
+    const fakeOrder = {
+      user: user._id,
+      paymentStatus: 'PENDING',
+      save: async function () { saved = true; return this; },
+    };
+    Order.findById = async () => fakeOrder;
+    user.cart = [{ product: createdProductId, quantity: 1 }];
+    const req = {
+      user: { _id: user._id },
+      body: {
+        orderId: 'order-1',
+        razorpayOrderId: 'order_real123',
+        razorpayPaymentId: 'pay_123',
+        razorpaySignature: 'not-a-valid-signature',
+      },
+    };
+    const res = createMockRes();
+    await verifyPayment(req, res);
+    if (previousSecret === undefined) delete process.env.RAZORPAY_KEY_SECRET;
+    else process.env.RAZORPAY_KEY_SECRET = previousSecret;
+    assert.strictEqual(res.statusCode, 400);
+    assert.strictEqual(fakeOrder.paymentStatus, 'FAILED');
+    assert.ok(saved, 'Failed order should be saved');
+    assert.strictEqual(user.cart.length, 1, 'Cart must not be cleared on failed payment');
+    console.log('✔ Test 46 Passed: Verify Payment rejects an invalid signature, marks FAILED, keeps the cart');
+    user.cart = [];
+  }
+
   console.log('\n==========================================');
-  console.log('All 40/40 Labs 01 + 03 + 04 + 05 Tests PASSED! 🎉');
+  console.log('All 46/46 Labs 01 + 03 + 04 + 05 + 06 Tests PASSED! 🎉');
   console.log('==========================================\n');
 }
 
