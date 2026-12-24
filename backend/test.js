@@ -878,6 +878,7 @@ async function runTests() {
     const fakeOrder = {
       user: user._id,
       paymentStatus: 'PENDING',
+      razorpayOrderId: 'order_real123',
       save: async function () { saved = true; return this; },
     };
     Order.findById = async () => fakeOrder;
@@ -903,8 +904,94 @@ async function runTests() {
     user.cart = [];
   }
 
+  // Tests 47-52: a client must not be able to skip the payment check
+  {
+    const crypto = require('crypto');
+    const previousSecret = process.env.RAZORPAY_KEY_SECRET;
+    const previousFindById = Customer.findById;
+    const secret = 'test_razorpay_secret';
+    const sign = (orderId, paymentId) =>
+      crypto.createHmac('sha256', secret).update(`${orderId}|${paymentId}`).digest('hex');
+
+    const verify = async ({ savedId, body, paymentStatus = 'PENDING', keySecret = secret }) => {
+      if (keySecret) process.env.RAZORPAY_KEY_SECRET = keySecret;
+      else delete process.env.RAZORPAY_KEY_SECRET;
+      const order = {
+        user: user._id,
+        paymentStatus,
+        razorpayOrderId: savedId,
+        save: async function () { return this; },
+      };
+      const customer = { cart: [{ product: createdProductId, quantity: 1 }], save: async () => {} };
+      Order.findById = async () => order;
+      Customer.findById = async () => customer;
+      const res = createMockRes();
+      await verifyPayment({ user: { _id: user._id }, body: { orderId: 'order-1', ...body } }, res);
+      return { res, order, customer };
+    };
+
+    // Test 47: no Razorpay order ID -> 400
+    let r = await verify({ savedId: 'order_real123', body: {} });
+    assert.strictEqual(r.res.statusCode, 400);
+    assert.strictEqual(r.order.paymentStatus, 'FAILED');
+    assert.strictEqual(r.customer.cart.length, 1);
+    console.log('✔ Test 47 Passed: Verify Payment rejects a request without a Razorpay order ID');
+
+    // Test 48: client sends a fake simulated ID -> 400
+    r = await verify({
+      savedId: 'order_real123',
+      body: { razorpayOrderId: 'sim_fake', razorpayPaymentId: 'x', razorpaySignature: 'simulated' },
+    });
+    assert.strictEqual(r.res.statusCode, 400);
+    assert.strictEqual(r.order.paymentStatus, 'FAILED');
+    console.log('✔ Test 48 Passed: Verify Payment rejects a fake simulated order ID');
+
+    // Test 49: valid signature from a different Razorpay order -> 400
+    r = await verify({
+      savedId: 'order_real123',
+      body: {
+        razorpayOrderId: 'order_other',
+        razorpayPaymentId: 'pay_1',
+        razorpaySignature: sign('order_other', 'pay_1'),
+      },
+    });
+    assert.strictEqual(r.res.statusCode, 400);
+    console.log('✔ Test 49 Passed: Verify Payment rejects a payment made for a different order');
+
+    // Test 50: correct payment -> PAID, cart cleared
+    r = await verify({
+      savedId: 'order_real123',
+      body: {
+        razorpayOrderId: 'order_real123',
+        razorpayPaymentId: 'pay_1',
+        razorpaySignature: sign('order_real123', 'pay_1'),
+      },
+    });
+    assert.strictEqual(r.res.statusCode, 200);
+    assert.strictEqual(r.order.paymentStatus, 'PAID');
+    assert.strictEqual(r.customer.cart.length, 0);
+    console.log('✔ Test 50 Passed: Verify Payment accepts a valid signature and clears the cart');
+
+    // Test 51: simulation still works when the server has no Razorpay secret
+    r = await verify({ savedId: 'sim_1', body: { razorpayOrderId: 'sim_1' }, keySecret: null });
+    assert.strictEqual(r.res.statusCode, 200);
+    assert.strictEqual(r.order.paymentStatus, 'PAID');
+    console.log('✔ Test 51 Passed: Simulation mode works only without a Razorpay secret');
+
+    // Test 52: repeating verification does not change a paid order or the cart
+    r = await verify({ savedId: 'order_real123', body: {}, paymentStatus: 'PAID' });
+    assert.strictEqual(r.res.statusCode, 200);
+    assert.strictEqual(r.order.paymentStatus, 'PAID');
+    assert.strictEqual(r.customer.cart.length, 1);
+    console.log('✔ Test 52 Passed: Repeated verification leaves a paid order unchanged');
+
+    Customer.findById = previousFindById;
+    if (previousSecret === undefined) delete process.env.RAZORPAY_KEY_SECRET;
+    else process.env.RAZORPAY_KEY_SECRET = previousSecret;
+  }
+
   console.log('\n==========================================');
-  console.log('All 46/46 Labs 01 + 03 + 04 + 05 + 06 Tests PASSED! 🎉');
+  console.log('All 52/52 Labs 01 + 03 + 04 + 05 + 06 Tests PASSED! 🎉');
   console.log('==========================================\n');
 }
 

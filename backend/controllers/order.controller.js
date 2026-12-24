@@ -113,7 +113,14 @@ const createPaymentOrder = async (req, res) => {
         });
         razorpayOrderId = rzpOrder.id;
       } catch (rzpErr) {
-        console.warn('Razorpay order creation failed, using simulation:', rzpErr.message);
+        // Keys are configured, so never fall back to simulation (that would skip payment)
+        console.error('Razorpay order creation failed:', rzpErr.message);
+        order.paymentStatus = 'FAILED';
+        await order.save();
+        return res.status(502).json({
+          success: false,
+          message: 'Could not start the payment. Please try again.',
+        });
       }
     }
 
@@ -147,7 +154,9 @@ const createPaymentOrder = async (req, res) => {
 
 /**
  * Lab 06 Task 4 — POST /orders/verify-payment
- * Verifies Razorpay HMAC-SHA256 signature.
+ * Verifies Razorpay HMAC-SHA256 signature against the Razorpay order ID saved
+ * on our order, never the one sent by the client.
+ * Simulation is allowed only when the server has no Razorpay secret.
  * On success: marks order PAID + PLACED, clears user's cart.
  * On failure: marks FAILED, does NOT clear cart.
  */
@@ -168,18 +177,37 @@ const verifyPayment = async (req, res) => {
       return res.status(403).json({ success: false, message: 'Unauthorized' });
     }
 
+    // Already verified: a repeated request must not change a paid order or the cart
+    if (order.paymentStatus === 'PAID') {
+      return res.status(200).json({
+        success: true,
+        message: 'Payment already verified',
+        order,
+      });
+    }
+
     const secret = process.env.RAZORPAY_KEY_SECRET || '';
+    const savedOrderId = order.razorpayOrderId || '';
     let isValid = false;
 
-    if (!secret || !razorpayOrderId || razorpayOrderId.startsWith('sim_')) {
-      // Simulation mode — treat as valid
-      isValid = true;
-    } else {
-      const expectedSig = crypto
-        .createHmac('sha256', secret)
-        .update(`${razorpayOrderId}|${razorpayPaymentId}`)
-        .digest('hex');
-      isValid = expectedSig === razorpaySignature;
+    if (!secret) {
+      // Simulation mode: only for orders this server created as simulated
+      isValid = savedOrderId.startsWith('sim_') && razorpayOrderId === savedOrderId;
+    } else if (
+      savedOrderId &&
+      razorpayOrderId === savedOrderId &&
+      typeof razorpayPaymentId === 'string' &&
+      typeof razorpaySignature === 'string'
+    ) {
+      const expected = Buffer.from(
+        crypto
+          .createHmac('sha256', secret)
+          .update(`${savedOrderId}|${razorpayPaymentId}`)
+          .digest('hex')
+      );
+      const received = Buffer.from(razorpaySignature);
+      isValid =
+        expected.length === received.length && crypto.timingSafeEqual(expected, received);
     }
 
     if (!isValid) {
